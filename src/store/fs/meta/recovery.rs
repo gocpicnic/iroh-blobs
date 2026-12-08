@@ -90,6 +90,13 @@ pub(super) fn recover(
     Ok(res)
 }
 
+fn ensure_parent(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
 /// Turns a complete entry into a partial one with the same files.
 ///
 /// Inline parts are written to files, since a partial entry lives in files
@@ -105,14 +112,20 @@ fn make_partial(
 ) -> Result<(), ActorError> {
     if let DataLocation::Inline(()) = data_location {
         let data = inline(&tables.inline_data, hash)?;
-        fs::write(paths.data_path(hash), data).std_context("writing data")?;
+        let path = paths.data_path(hash);
+        ensure_parent(&path).std_context("creating data shard directory")?;
+        fs::write(path, data).std_context("writing data")?;
     }
     if let OutboardLocation::Inline(()) = outboard_location {
         let outboard = inline(&tables.inline_outboard, hash)?;
-        fs::write(paths.outboard_path(hash), outboard).std_context("writing outboard")?;
+        let path = paths.outboard_path(hash);
+        ensure_parent(&path).std_context("creating outboard shard directory")?;
+        fs::write(path, outboard).std_context("writing outboard")?;
     }
     // the size goes in the slot of the last chunk group
-    let mut sizes = fs::File::create(paths.sizes_path(hash)).std_context("creating sizes")?;
+    let sizes_path = paths.sizes_path(hash);
+    ensure_parent(&sizes_path).std_context("creating sizes shard directory")?;
+    let mut sizes = fs::File::create(sizes_path).std_context("creating sizes")?;
     sizes
         .write_all_at(size_slot(size.saturating_sub(1)), &size.to_le_bytes())
         .std_context("writing sizes")?;

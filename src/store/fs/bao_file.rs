@@ -84,6 +84,10 @@ impl CompleteStorage {
 /// Create a file for reading and writing, but *without* truncating the existing
 /// file.
 fn create_read_write(path: impl AsRef<Path>) -> io::Result<File> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     OpenOptions::new()
         .read(true)
         .write(true)

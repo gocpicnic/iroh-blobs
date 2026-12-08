@@ -6,6 +6,39 @@ use n0_future::time::Duration;
 use super::{meta::raw_outboard_size, temp_name};
 use crate::{store::gc::GcConfig, Hash};
 
+/// Optional directory sharding for blob files.
+///
+/// A depth of `0` keeps the historical flat layout:
+///
+/// ```text
+/// data/<hash>.data
+/// ```
+///
+/// A depth of `2` produces:
+///
+/// ```text
+/// data/ab/cd/<hash>.data
+/// ```
+///
+/// Each level consumes two hexadecimal characters of the hash.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShardConfig {
+    /// Number of two-character directory levels. Clamped to `0..=16`.
+    pub depth: u8,
+}
+
+impl ShardConfig {
+    /// Create a shard configuration.
+    ///
+    /// The maximum useful depth is 16, since a BLAKE3 hash is 32 bytes.
+    /// Larger values are clamped.
+    pub fn new(depth: u8) -> Self {
+        Self {
+            depth: depth.min(16),
+        }
+    }
+}
+
 /// Options for directories used by the file store.
 #[derive(Debug, Clone)]
 pub struct PathOptions {
@@ -15,6 +48,8 @@ pub struct PathOptions {
     /// This *must* be on the same device as `data_path`, since we need to
     /// atomically move temp files into place.
     pub temp_path: PathBuf,
+    /// Optional directory sharding for blob files.
+    pub shards: ShardConfig,
 }
 
 impl PathOptions {
@@ -22,23 +57,46 @@ impl PathOptions {
         Self {
             data_path: root.join("data"),
             temp_path: root.join("temp"),
+            shards: ShardConfig::default(),
         }
     }
 
+    /// Create path options with directory sharding.
+    pub fn sharded(root: &Path, depth: u8) -> Self {
+        Self {
+            data_path: root.join("data"),
+            temp_path: root.join("temp"),
+            shards: ShardConfig::new(depth),
+        }
+    }
+
+    fn sharded_path(&self, hash: &Hash, suffix: &str) -> PathBuf {
+        let hex = hash.to_hex().to_string();
+        let mut path = self.data_path.clone();
+
+        for level in 0..self.shards.depth as usize {
+            let start = level * 2;
+            path.push(&hex[start..start + 2]);
+        }
+
+        path.push(format!("{hex}.{suffix}"));
+        path
+    }
+
     pub fn data_path(&self, hash: &Hash) -> PathBuf {
-        self.data_path.join(format!("{}.data", hash.to_hex()))
+        self.sharded_path(hash, "data")
     }
 
     pub fn outboard_path(&self, hash: &Hash) -> PathBuf {
-        self.data_path.join(format!("{}.obao4", hash.to_hex()))
+        self.sharded_path(hash, "obao4")
     }
 
     pub fn sizes_path(&self, hash: &Hash) -> PathBuf {
-        self.data_path.join(format!("{}.sizes4", hash.to_hex()))
+        self.sharded_path(hash, "sizes4")
     }
 
     pub fn bitfield_path(&self, hash: &Hash) -> PathBuf {
-        self.data_path.join(format!("{}.bitfield", hash.to_hex()))
+        self.sharded_path(hash, "bitfield")
     }
 
     pub fn temp_file_name(&self) -> PathBuf {
@@ -167,6 +225,14 @@ impl Options {
         }
     }
 
+    /// Create options with directory sharding for blob files.
+    pub fn new_sharded(root: &Path, depth: u8) -> Self {
+        Self {
+            path: PathOptions::sharded(root, depth),
+            ..Self::new(root)
+        }
+    }
+
     /// True if files must reach the disk before metadata that depends on them is recorded.
     pub(crate) fn syncs_files(&self) -> bool {
         self.crash_consistency == CrashConsistency::PowerLoss
@@ -186,5 +252,65 @@ impl Options {
     pub fn is_inlined_all(&self, data_size: u64) -> bool {
         let outboard_size = raw_outboard_size(data_size);
         self.is_inlined_data(data_size) && self.is_inlined_outboard(outboard_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{PathOptions, ShardConfig};
+    use crate::Hash;
+
+    fn hash() -> Hash {
+        Hash::new(b"sharded path test")
+    }
+
+    #[test]
+    fn flat_paths_are_unchanged() {
+        let paths = PathOptions::new(Path::new("/store"));
+        let hash = hash();
+        let hex = hash.to_hex().to_string();
+
+        assert_eq!(
+            paths.data_path(&hash),
+            Path::new("/store/data").join(format!("{hex}.data"))
+        );
+        assert_eq!(
+            paths.outboard_path(&hash),
+            Path::new("/store/data").join(format!("{hex}.obao4"))
+        );
+    }
+
+    #[test]
+    fn sharded_paths_use_two_hex_characters_per_level() {
+        let paths = PathOptions::sharded(Path::new("/store"), 2);
+        let hash = hash();
+        let hex = hash.to_hex().to_string();
+        let expected_dir = Path::new("/store/data").join(&hex[0..2]).join(&hex[2..4]);
+
+        assert_eq!(
+            paths.data_path(&hash),
+            expected_dir.join(format!("{hex}.data"))
+        );
+        assert_eq!(
+            paths.outboard_path(&hash),
+            expected_dir.join(format!("{hex}.obao4"))
+        );
+        assert_eq!(
+            paths.sizes_path(&hash),
+            expected_dir.join(format!("{hex}.sizes4"))
+        );
+        assert_eq!(
+            paths.bitfield_path(&hash),
+            expected_dir.join(format!("{hex}.bitfield"))
+        );
+    }
+
+    #[test]
+    fn shard_depth_is_clamped() {
+        assert_eq!(ShardConfig::new(0).depth, 0);
+        assert_eq!(ShardConfig::new(2).depth, 2);
+        assert_eq!(ShardConfig::new(99).depth, 16);
     }
 }

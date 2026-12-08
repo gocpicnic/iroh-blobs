@@ -65,6 +65,9 @@ impl TempPath {
 
     /// Moves the file to `target`. If this fails, the file is removed on drop.
     pub fn persist(mut self, target: &Path) -> io::Result<()> {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::rename(self.as_ref(), target)?;
         self.0 = None;
         Ok(())

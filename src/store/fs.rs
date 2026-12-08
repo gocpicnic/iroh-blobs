@@ -1792,6 +1792,16 @@ impl EntityApi for HashContext {
             };
             let path = self.global.options.path.bitfield_path(hash);
             trace!("writing bitfield for hash {} to {}", hash, path.display());
+            if let Some(parent) = path.parent() {
+                if let Err(cause) = std::fs::create_dir_all(parent) {
+                    error!(
+                        "failed to create bitfield directory for {} at {}: {:?}",
+                        hash,
+                        parent.display(),
+                        cause
+                    );
+                }
+            }
             if let Err(cause) = fs.write_bitfield(&path, self.global.options.syncs_files()) {
                 error!(
                     "failed to write bitfield for {} at {}: {:?}",
@@ -3795,6 +3805,61 @@ pub mod tests {
         // Ensure we end with a reset code to prevent color bleeding
         result.push_str("\x1b[0m");
         result
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_sharded_path_store_round_trip() -> TestResult<()> {
+        let testdir = tempfile::tempdir()?;
+        let root = testdir.path().join("store");
+        let options = Options::new_sharded(&root, 2);
+        let store = FsStore::load_with_opts(root.join("blobs.db"), options.clone()).await?;
+
+        let data = test_data(1024 * 1024);
+        let hash = Hash::new(&data);
+        store.add_bytes(data.clone()).await?;
+
+        let hex = hash.to_hex().to_string();
+        let expected = root
+            .join("data")
+            .join(&hex[0..2])
+            .join(&hex[2..4])
+            .join(format!("{hex}.data"));
+        assert_eq!(options.path.data_path(&hash), expected);
+        assert!(expected.exists(), "sharded data file was not created");
+
+        assert_eq!(store.get_bytes(hash).await?, data);
+        store.shutdown().await?;
+
+        let store = FsStore::load_with_opts(root.join("blobs.db"), options).await?;
+        assert_eq!(store.get_bytes(hash).await?, data);
+        store.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_sharded_path_import_from_file() -> TestResult<()> {
+        let testdir = tempfile::tempdir()?;
+        let root = testdir.path().join("store");
+        let options = Options::new_sharded(&root, 2);
+        let data = test_data(1024 * 128 + 1);
+        let hash = Hash::new(&data);
+        let source = testdir.path().join("source.bin");
+        std::fs::write(&source, &data)?;
+
+        let store = FsStore::load_with_opts(root.join("blobs.db"), options.clone()).await?;
+        store.add_path(&source).await?;
+
+        let data_path = options.path.data_path(&hash);
+        assert!(data_path.exists(), "sharded imported data file is missing");
+        assert_eq!(store.get_bytes(hash).await?, data);
+        store.shutdown().await?;
+
+        let store = FsStore::load_with_opts(root.join("blobs.db"), options).await?;
+        assert_eq!(store.get_bytes(hash).await?, data);
+        store.shutdown().await?;
+        Ok(())
     }
 
     fn bytes_to_stream(
